@@ -2,7 +2,12 @@
 Azure Key Vault Secrets Backup Script
 --------------------------------------
 Reads configuration from environment variables and backs up all secrets
-from an Azure Key Vault to a local JSON file.
+from an Azure Key Vault to a local file, ENCRYPTED with age (https://age-encryption.org).
+
+The backup is encrypted in memory and only the encrypted file is written
+(keyvault_backup_<time>.json.age, permissions 600). A plain JSON file never
+touches the disk. Encrypting needs only the age PUBLIC key; decrypting needs the
+secret key, which is kept elsewhere (e.g. a password manager). See kv-decrypt.sh.
 
 Required Environment Variables:
     AZURE_KEYVAULT_URI      - e.g. https://my-vault.vault.azure.net/
@@ -11,17 +16,24 @@ Required Environment Variables:
     AZURE_GRANT_TYPE        - Typically: client_credentials
     AZURE_SCOPE             - e.g. https://vault.azure.net/.default
     AZURE_TENANT_ID         - Your Azure AD tenant ID
+    AZURE_BACKUP_AGE_RECIPIENT - age public key (age1...) the backup is encrypted to.
+                              Not a secret. Without it the script refuses to run.
+
+Requires the `age` command (e.g. `sudo apt install age`).
 
 Optional:
     AZURE_BACKUP_OUTPUT_DIR - Directory to write backup file (default: ./backups)
 """
 
 import os
+import re
 import sys
 import json
 import time
+import shutil
 import logging
 import hashlib
+import subprocess
 import requests
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,19 +155,73 @@ def get_secret_value(vault_uri: str, token: str, name: str) -> dict:
     }
 
 
+# ── Encryption (age) ──────────────────────────────────────────────────────────
+# Kept out of Config on purpose: restore-keyvault.py reuses Config and must not
+# need an age key to write secrets.
+AGE_RECIPIENT_RE = re.compile(r"^age1[02-9ac-hj-np-z]{58}$")
+AGE_HEADER = b"age-encryption.org/v1\n"
+
+
+def require_age_recipient() -> str:
+    """Return the age public key, or stop before anything is fetched from the vault."""
+    recipient = (os.getenv("AZURE_BACKUP_AGE_RECIPIENT") or "").strip()
+    if not recipient:
+        log.error(
+            "AZURE_BACKUP_AGE_RECIPIENT is not set. Backups are written encrypted only; "
+            "set it to your age public key (age1...). Nothing was fetched."
+        )
+        sys.exit(1)
+    if not AGE_RECIPIENT_RE.match(recipient):
+        log.error(
+            "AZURE_BACKUP_AGE_RECIPIENT does not look like an age public key "
+            "(expected 'age1' + 58 characters). Is it the SECRET key by mistake? "
+            "Never put the secret key in .env. Nothing was fetched."
+        )
+        sys.exit(1)
+    if not shutil.which("age"):
+        log.error("The 'age' command is not installed (sudo apt install age). Nothing was fetched.")
+        sys.exit(1)
+    return recipient
+
+
+def encrypt(plain: bytes, recipient: str) -> bytes:
+    """Encrypt in memory with `age -r <recipient>`; the plain bytes never touch the disk."""
+    result = subprocess.run(
+        ["age", "--encrypt", "--recipient", recipient],
+        input=plain,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.startswith(AGE_HEADER):
+        log.error("age encryption failed: %s", result.stderr.decode(errors="replace").strip())
+        sys.exit(1)
+    return result.stdout
+
+
 # ── Backup writer ─────────────────────────────────────────────────────────────
-def write_backup(cfg: Config, backup: dict) -> Path:
-    cfg.output_dir.mkdir(parents=True, exist_ok=True)
+def write_backup(cfg: Config, backup: dict, recipient: str) -> tuple[Path, str]:
+    """Write ONLY the encrypted backup (mode 600). Returns (path, SHA-256 of the plain JSON)."""
+    cfg.output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out_path = cfg.output_dir / f"keyvault_backup_{timestamp}.json"
-    out_path.write_text(json.dumps(backup, indent=2, default=str), encoding="utf-8")
-    log.info("Backup saved → %s", out_path)
-    return out_path
+    out_path = cfg.output_dir / f"keyvault_backup_{timestamp}.json.age"
+
+    plain = json.dumps(backup, indent=2, default=str).encode("utf-8")
+    plain_sha256 = hashlib.sha256(plain).hexdigest()
+    cipher = encrypt(plain, recipient)
+    del plain
+
+    # O_EXCL: never overwrite an existing backup; 0o600: only the owner can read it.
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(cipher)
+    log.info("Encrypted backup saved → %s", out_path)
+    return out_path, plain_sha256
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     cfg = Config()
+    recipient = require_age_recipient()  # fail before touching the vault
 
     token = get_access_token(cfg)
 
@@ -174,16 +240,19 @@ def main():
             "vault_uri":    cfg.keyvault_uri,
             "backup_time":  datetime.now(timezone.utc).isoformat(),
             "secret_count": len(backup_secrets),
-            "tool_version": "1.0.0",
+            "tool_version": "1.1.0",
         },
         "secrets": backup_secrets,
     }
 
-    out_path = write_backup(cfg, backup)
-    log.info("✓ Backup complete — %d secret(s) saved to %s", len(backup_secrets), out_path)
+    out_path, plain_sha256 = write_backup(cfg, backup, recipient)
+    del backup, backup_secrets
+    log.info("✓ Backup complete — %d secret(s), encrypted, saved to %s", len(names), out_path)
 
-    checksum = hashlib.sha256(out_path.read_bytes()).hexdigest()
-    log.info("SHA-256: %s", checksum)
+    # Plain-JSON checksum: proves a later decrypt gives back exactly this backup
+    #   ./kv-decrypt.sh --sha256 <file>.json.age   → must print the same value.
+    log.info("SHA-256 of the backup content (check after decrypt): %s", plain_sha256)
+    log.info("SHA-256 of the encrypted file: %s", hashlib.sha256(out_path.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":

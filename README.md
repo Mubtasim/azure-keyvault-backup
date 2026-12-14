@@ -2,7 +2,8 @@
 
 Two small Python scripts for getting secrets out of and back into Azure Key Vault, using only the Key Vault REST API and a service principal. No Azure CLI or SDK needed.
 
-- **`backup-keyvault.py`** exports every enabled secret (value, content type, tags, dates) to a timestamped JSON file and prints its SHA-256 checksum.
+- **`backup-keyvault.py`** exports every enabled secret (value, content type, tags, dates) to a timestamped file **encrypted with [age](https://age-encryption.org)** — a plain JSON copy never touches the disk — and prints SHA-256 checksums.
+- **`kv-decrypt.sh`** decrypts a backup when you need a secret back; the age secret key is asked for with hidden input and never written to a file.
 - **`restore-keyvault.py`** batch-writes secrets from a CSV. It validates the whole file before writing anything, supports `--dry-run`, skips unchanged values by default, recovers soft-deleted secrets on request, runs requests in parallel, and retries throttling (`429`) and `5xx` errors with backoff.
 
 I wrote these to back up and seed the Key Vaults of production projects without clicking through the Azure Portal one secret at a time.
@@ -11,8 +12,10 @@ I wrote these to back up and seed the Key Vaults of production projects without 
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env                       # fill in your vault and service principal
-python backup-keyvault.py                  # → backups/keyvault_backup_<timestamp>.json
+sudo apt install age                       # or see https://github.com/FiloSottile/age#installation
+cp .env.example .env                       # fill in your vault, service principal and age public key
+python backup-keyvault.py                  # → backups/keyvault_backup_<timestamp>.json.age
+./kv-decrypt.sh --sha256 backups/keyvault_backup_<timestamp>.json.age
 python restore-keyvault.py secrets.csv --dry-run
 ```
 
@@ -24,6 +27,27 @@ The full guide follows.
 
 - Python 3.10 or higher
 - An Azure service principal with **read access** to the Key Vault
+- `age` — `sudo apt install age` (other systems: https://github.com/FiloSottile/age#installation)
+- An age key pair (one-time setup, see below)
+
+### One-time: create your age key pair
+
+Turn off clipboard history (or use a private mode) first — you are about to copy a secret.
+Start the command with a space so it stays out of your shell history:
+
+```bash
+ age-keygen
+```
+
+It prints two lines and writes no file:
+
+```
+# public key: age1...            ← goes into .env as AZURE_BACKUP_AGE_RECIPIENT (not secret)
+AGE-SECRET-KEY-1...              ← the secret key: store it in your password manager ONLY
+```
+
+Store **both** lines in a secure note in your password manager, then `clear` the terminal and close it.
+Do not keep the secret key on the machine that holds the backups. If you lose it, the backups cannot be decrypted.
 
 ---
 
@@ -46,6 +70,7 @@ AZURE_CLIENT_ID=your-client-id
 AZURE_CLIENT_SECRET=your-client-secret
 AZURE_GRANT_TYPE=client_credentials
 AZURE_SCOPE=https://vault.azure.net/.default
+AZURE_BACKUP_AGE_RECIPIENT=age1your-public-key
 ```
 
 > ⚠️ **Never commit `.env` to Git.** Add it to your `.gitignore` immediately.
@@ -60,6 +85,7 @@ AZURE_SCOPE=https://vault.azure.net/.default
 | `AZURE_CLIENT_SECRET` | Azure Portal → App Registrations → your app → Certificates & secrets |
 | `AZURE_GRANT_TYPE` | Always use `client_credentials` |
 | `AZURE_SCOPE` | Always use `https://vault.azure.net/.default` |
+| `AZURE_BACKUP_AGE_RECIPIENT` | The `age1...` **public** key from `age-keygen` (never the secret key) |
 
 ### Optional variables
 
@@ -80,7 +106,10 @@ That's it. The script will:
 1. Authenticate with Azure AD using your service principal
 2. List all enabled secrets in the vault
 3. Fetch the latest value of each secret
-4. Save everything to a timestamped JSON file
+4. Encrypt everything in memory with your age public key
+5. Save only the encrypted file (permissions `600`, owner-only)
+
+Without `AZURE_BACKUP_AGE_RECIPIENT`, or with something that is not an `age1...` public key, the script stops **before** it reads anything from the vault.
 
 ---
 
@@ -89,10 +118,10 @@ That's it. The script will:
 Backups are saved to the `./backups/` folder (or your custom `AZURE_BACKUP_OUTPUT_DIR`) with a name like:
 
 ```
-backups/keyvault_backup_20260314T120000Z.json
+backups/keyvault_backup_20260314T120000Z.json.age
 ```
 
-The JSON structure looks like this:
+After decrypting, the JSON structure looks like this:
 
 ```json
 {
@@ -100,7 +129,7 @@ The JSON structure looks like this:
     "vault_uri": "https://your-vault.vault.azure.net/",
     "backup_time": "2026-03-14T12:00:00+00:00",
     "secret_count": 12,
-    "tool_version": "1.0.0"
+    "tool_version": "1.1.0"
   },
   "secrets": [
     {
@@ -117,7 +146,41 @@ The JSON structure looks like this:
 }
 ```
 
-A **SHA-256 checksum** of the file is printed at the end of the run — save it if you need to verify the file hasn't been tampered with later.
+Two **SHA-256 checksums** are printed at the end of the run:
+
+- **backup content** — what you get back after decrypting. Save it: `./kv-decrypt.sh --sha256 <file>` must print the same value.
+- **encrypted file** — to check the `.age` file itself has not changed.
+
+---
+
+## 4b. Decrypt a Backup
+
+Only when you need a secret back. `kv-decrypt.sh` asks for the secret key with hidden input and passes it to age through a pipe — the key is never written to a file or to shell history.
+
+```bash
+# Check a backup decrypts to exactly what was backed up (compare with the logged content checksum)
+./kv-decrypt.sh --sha256 backups/keyvault_backup_20260314T120000Z.json.age
+
+# Show one secret
+./kv-decrypt.sh backups/keyvault_backup_20260314T120000Z.json.age \
+  | jq -r '.secrets[] | select(.name=="my-api-key") | .value'
+
+# Show the whole backup (prints secrets to the terminal)
+./kv-decrypt.sh backups/keyvault_backup_20260314T120000Z.json.age
+```
+
+Paste the `AGE-SECRET-KEY-1...` line from your password manager when asked.
+
+> ⚠️ Avoid redirecting the output into a file — that recreates the plain backup on disk. If you must, use `/dev/shm` (memory) and delete it afterwards.
+
+### Encrypt an older plain backup
+
+```bash
+age -r age1your-public-key -o backups/old.json.age backups/old.json
+chmod 600 backups/old.json.age
+./kv-decrypt.sh --sha256 backups/old.json.age   # must equal: sha256sum backups/old.json
+shred -u backups/old.json
+```
 
 ---
 
@@ -218,6 +281,15 @@ The script exits with code `1` if any secret failed or conflicted. Throttling (`
 
 **`Failed to list secrets [403]`**
 → Your service principal lacks permissions on the Key Vault. See Section 5 above.
+
+**`AZURE_BACKUP_AGE_RECIPIENT is not set` / `does not look like an age public key`**
+→ Put the `age1...` **public** key in `.env`. Never the `AGE-SECRET-KEY-1...` line.
+
+**`The 'age' command is not installed`**
+→ `sudo apt install age`.
+
+**`no identity matched any of the recipients`** (when decrypting)
+→ The backup was encrypted to a different age key. Use the secret key that belongs to the public key in `.env` at backup time.
 
 **`ModuleNotFoundError: No module named 'dotenv'`**
 → Run `pip install -r requirements.txt`.
