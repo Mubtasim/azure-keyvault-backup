@@ -3,9 +3,10 @@
 .env.*
 !.env.example
 
-# Backup output files
+# Backup output files (encrypted or not — never in git)
 backups/
 *.json
+*.age
 
 # Secret input files for restore-keyvault.py
 *.csv
